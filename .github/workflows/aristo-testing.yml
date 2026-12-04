@@ -1,0 +1,97 @@
+name: Deploy Google Cloud (testing)
+on:
+  push:
+    branches: [testing]
+permissions: {}
+concurrency:
+  group: aristo-release-testing
+  cancel-in-progress: false
+env:
+  PROJECT: crud-b4c21c5e3b6d4562929c9f
+  REGION: us-east1
+  IMAGE_BASE: us-east1-docker.pkg.dev/crud-b4c21c5e3b6d4562929c9f/crud-testing/app
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the CRUD against disposable PostgreSQL
+        run: docker compose -f compose.verify.yaml up --build --abort-on-container-exit --exit-code-from tests
+      - name: Build the release image
+        run: |
+          docker build -f deploy/Dockerfile.cloudrun -t "$IMAGE_BASE:$GITHUB_SHA" .
+          docker save "$IMAGE_BASE:$GITHUB_SHA" | gzip > "$RUNNER_TEMP/image.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-image
+          path: ${{ runner.temp }}/image.tar.gz
+          retention-days: 1
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RUNTIME: crud-testing-runtime@crud-b4c21c5e3b6d4562929c9f.iam.gserviceaccount.com
+      INSTANCE: crud-b4c21c5e3b6d4562929c9f:us-east1:crud-testing-db
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-image
+          path: ${{ runner.temp }}/bundle
+      - run: docker load -i "$RUNNER_TEMP/bundle/image.tar.gz"
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: 'projects/385444239072/locations/global/workloadIdentityPools/aristo-testing/providers/github'
+          service_account: 'crud-testing-release@crud-b4c21c5e3b6d4562929c9f.iam.gserviceaccount.com'
+          project_id: 'crud-b4c21c5e3b6d4562929c9f'
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Push image and apply migrations
+        run: |
+          set -euo pipefail
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker push "$IMAGE_BASE:$GITHUB_SHA"
+          IMAGE=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE_BASE:$GITHUB_SHA")
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          gcloud run jobs deploy crud-testing-migrate --image="$IMAGE" --region="$REGION" --project="$PROJECT" \
+            --service-account="$RUNTIME" --set-cloudsql-instances="$INSTANCE" \
+            --set-secrets=DATABASE_URL=crud-testing-database-url:1 --command=alembic --args=upgrade,head \
+            --tasks=1 --max-retries=0 --task-timeout=10m --quiet
+          gcloud run jobs execute crud-testing-migrate --region="$REGION" --project="$PROJECT" --wait
+      - id: service
+        name: Release application
+        run: |
+          set -euo pipefail
+          gcloud run deploy crud-testing --region="$REGION" --project="$PROJECT" --image="$IMAGE" \
+            --service-account="$RUNTIME" --add-cloudsql-instances="$INSTANCE" --execution-environment=gen2 \
+            --set-secrets=DATABASE_URL=crud-testing-database-url:1 --port=8080 --cpu=1 --memory=512Mi \
+            --min-instances=0 --max-instances=2 --concurrency=20 --allow-unauthenticated --quiet
+          URL=$(gcloud run services describe crud-testing --region="$REGION" --project="$PROJECT" --format='value(status.url)')
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+      - id: smoke
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: 'projects/385444239072/locations/global/workloadIdentityPools/aristo-testing/providers/github'
+          service_account: 'crud-testing-release@crud-b4c21c5e3b6d4562929c9f.iam.gserviceaccount.com'
+          token_format: id_token
+          id_token_audience: ${{ steps.service.outputs.url }}
+          id_token_include_email: true
+      - name: Verify web, API and database
+        env:
+          URL: ${{ steps.service.outputs.url }}
+          TOKEN: ${{ steps.smoke.outputs.id_token }}
+        run: |
+          set -euo pipefail
+          auth=(-H "Authorization: Bearer $TOKEN")
+          curl -fsS "${auth[@]}" "$URL/health" | jq -e '.status == "ok"'
+          curl -fsS "${auth[@]}" "$URL/api/client" | jq -e 'type == "array"' >/dev/null
+          curl -fsS "${auth[@]}" "$URL/" -o "$RUNNER_TEMP/index.html"
+          grep -iq '<!doctype html' "$RUNNER_TEMP/index.html"
+          if [[ '--allow-unauthenticated' == '--allow-unauthenticated' ]]; then curl -fsS "$URL/health" | jq -e '.status == "ok"'; fi
