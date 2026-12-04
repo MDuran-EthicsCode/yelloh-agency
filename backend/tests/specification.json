@@ -1,0 +1,32 @@
+{
+  "name": "Yelloh Agency",
+  "description": "",
+  "entity_name": "client",
+  "stack": {
+    "frontend": "react",
+    "backend": "fastapi",
+    "database": "postgresql"
+  },
+  "fields": [
+    {
+      "name": "name",
+      "type": "text",
+      "required": true
+    },
+    {
+      "name": "birthdate",
+      "type": "date",
+      "required": true
+    },
+    {
+      "name": "nationality",
+      "type": "text",
+      "required": true
+    },
+    {
+      "name": "age",
+      "type": "integer",
+      "required": true
+    }
+  ]
+}

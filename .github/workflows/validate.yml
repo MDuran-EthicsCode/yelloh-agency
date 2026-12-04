@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main, testing]
+  pull_request:
+    branches: [main, testing]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: PostgreSQL migrations and CRUD
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: verify-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate migrations and CRUD against disposable PostgreSQL
+        run: docker compose -f compose.verify.yaml up --build --abort-on-container-exit --exit-code-from tests
+      - name: Show validation logs
+        if: always()
+        run: docker compose -f compose.verify.yaml logs --no-color --tail 300
+      - name: Remove disposable validation environment
+        if: always()
+        run: docker compose -f compose.verify.yaml down --volumes --remove-orphans
+
+  frontend:
+    name: Compile frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build React frontend
+        run: docker build --tag crud-frontend-check ./frontend

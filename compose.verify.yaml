@@ -1,0 +1,21 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: verify
+      POSTGRES_DB: verify
+      POSTGRES_HOST_AUTH_METHOD: trust
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U verify -d verify"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  tests:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://verify@db:5432/verify
+      CRUD_VERIFY: "1"
+    depends_on:
+      db: {condition: service_healthy}
+    command: [sh, -c, "alembic upgrade head && alembic check && python -m pytest tests -q -p no:cacheprovider && alembic downgrade base && alembic upgrade head"]
